@@ -1,0 +1,24 @@
+/var/log/cloud-init.log
+{
+    su root root
+    missingok
+    nocreate
+    notifempty
+    rotate 6
+    compress
+    delaycompress
+    size 1M
+}
+/var/log/cloud-init-output.log
+{
+    su root root
+    missingok
+    # Create new log file with other read permissions
+    create 664 root adm
+    notifempty
+    rotate 6
+    compress
+    delaycompress
+    # Don't rotate until size gets large
+    minsize 10M
+}

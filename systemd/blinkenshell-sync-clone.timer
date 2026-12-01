@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync the clone blinkenshell website timer
+
+[Timer]
+OnCalendar=*-*-* 00:05:00
+
+Persistent=true
+
+[Install]
+WantedBy=timers.target

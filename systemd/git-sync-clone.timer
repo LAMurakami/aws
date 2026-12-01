@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync the clone git repos timer
+
+[Timer]
+OnCalendar=*-*-* 00:53:00
+
+Persistent=true
+
+[Install]
+WantedBy=timers.target

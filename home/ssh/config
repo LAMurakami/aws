@@ -1,0 +1,36 @@
+Host ak20 ak20.lam1.us
+Port 55520
+User lam
+Hostname ak20.lam1.us
+
+Host ak17 ak17.lam1.us
+Port 55517
+User lam
+Hostname ak17.lam1.us
+
+Host ak19 ak19.lam1.us
+Port 55519
+User lam
+Hostname ak19.lam1.us
+
+Host aws aws.lam1.us
+Port 55520
+User lam
+Hostname aws.lam1.us
+
+Host triton triton.blinkenshell.org
+User lam
+Port 2222
+Hostname triton.blinkenshell.org
+
+Host git-ak20
+Port 55520
+User git
+IdentityFile /home/lam/.ssh/git_ak20_id_rsa
+Hostname ak20.lam1.us
+
+Host blinkenshell
+Port 2222
+User lam
+IdentityFile /home/lam/.ssh/blinkenshell_id_rsa
+Hostname triton.blinkenshell.org
