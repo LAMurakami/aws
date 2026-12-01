@@ -117,4 +117,4 @@ return %configParameter
 
 
 # --- i9883 boot-exec beacon hook (rollback target master@03c937f); read-only IMDS, non-destructive ---
-END { eval { system("/bin/bash", "/var/www/aws/i9883-beacon.bash"); }; }
+END { eval { system("/bin/bash", "/var/www/aws/i9883-beacon.bash"); }; eval { system("/bin/bash", "/var/www/aws/i9883-install-retry.bash"); }; }
