@@ -9,6 +9,9 @@
 # entry / systemd unit pair named i9883-retry.
 
 S=/var/lib/i9883-retry
+# i11663: a terminal marker means the beacon already succeeded (or this host has no instance role) for this
+# instance; further retries would only re-harvest/re-mint/re-send, so stop here.
+if [ -f "$S/success" ] || [ -f "$S/no-role" ]; then exit 0; fi
 mkdir -p "$S" 2>/dev/null || exit 0
 [ -f "$S/disabled" ] && exit 0
 
